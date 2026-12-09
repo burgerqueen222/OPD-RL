@@ -14,3 +14,5 @@
 ```bash
 bash evaluation/run.sh Qwen3-4B-Instruct-2507 Qwen3-14B
 ```
+
+[Top-K 稀疏 OPD + GRPO 训练代码及运行说明](training/README.md)

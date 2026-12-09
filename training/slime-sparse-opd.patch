@@ -1,0 +1,335 @@
+diff --git a/slime/backends/megatron_utils/actor.py b/slime/backends/megatron_utils/actor.py
+index f4851ef..b8c6a55 100644
+--- a/slime/backends/megatron_utils/actor.py
++++ b/slime/backends/megatron_utils/actor.py
+@@ -448,6 +448,8 @@ class MegatronTrainRayActor(TrainRayActor):
+         return {}
+ 
+     def train_actor(self, rollout_id: int, rollout_data: RolloutBatch, external_data=None) -> None:
++        if getattr(self.args, "opd_top_k", 0) and not any(rollout_data["rollout_mask_sums"]):
++            return
+         # Create data iterator for log_probs and train.
+         data_iterator = get_data_iterator(rollout_data)
+         num_microbatches = rollout_data["num_microbatches"]
+diff --git a/slime/backends/megatron_utils/loss.py b/slime/backends/megatron_utils/loss.py
+index 917a2b6..00d5bf3 100644
+--- a/slime/backends/megatron_utils/loss.py
++++ b/slime/backends/megatron_utils/loss.py
+@@ -542,6 +542,8 @@ def get_log_probs_and_entropy(
+     non_loss_data: bool = True,
+     top_p_token_ids: list[list[int]] | None = None,
+     top_p_token_offsets: list[list[int]] | None = None,
++    opd_topk_ids: list | None = None,
++    opd_topk_logps: list | None = None,
+ ) -> dict[str, list[torch.Tensor]]:
+     """Compute per-token log-probabilities (and optionally entropy) on responses.
+ 
+@@ -610,6 +612,22 @@ def get_log_probs_and_entropy(
+     )
+ 
+     res = {"log_probs": log_probs_list}
++    if opd_topk_ids is not None:
++        from slime.rollout.sparse_opd import sampled_bucket_kl
++
++        # The launcher fixes temperature to 1 and TP/CP to 1.
++        responses = get_responses(
++            logits.unsqueeze(0),
++            args=args,
++            unconcat_tokens=unconcat_tokens,
++            total_lengths=total_lengths,
++            response_lengths=response_lengths,
++            apply_temperature=False,
++        )
++        res["opd_reverse_kl"] = [
++            sampled_bucket_kl(chunk, actions, ids, teacher, args.opd_vocab_size)
++            for (chunk, actions), ids, teacher in zip(responses, opd_topk_ids, opd_topk_logps, strict=True)
++        ]
+     if with_entropy:
+         res["entropy"] = entropy_list
+ 
+@@ -827,7 +845,16 @@ def compute_advantages_and_returns(args: Namespace, rollout_data: RolloutBatch)
+         raise NotImplementedError(f"advantage_estimator {args.advantage_estimator} is not supported. ")
+ 
+     # Apply on-policy distillation KL penalty to advantages (orthogonal to advantage estimator)
+-    if args.use_opd:
++    if getattr(args, "opd_top_k", 0):
++        penalties = rollout_data["opd_reverse_kl"]
++        for advantage, penalty in zip(advantages, penalties, strict=True):
++            if advantage.shape != penalty.shape:
++                raise ValueError("Sparse OPD advantages do not align with response tokens")
++        advantages = [
++            args.opd_grpo_coef * advantage - args.opd_kl_coef * penalty
++            for advantage, penalty in zip(advantages, penalties, strict=True)
++        ]
++    elif args.use_opd:
+         apply_opd_kl_to_advantages(
+             args=args,
+             rollout_data=rollout_data,
+diff --git a/slime/backends/megatron_utils/model.py b/slime/backends/megatron_utils/model.py
+index 51884e9..a97b39f 100644
+--- a/slime/backends/megatron_utils/model.py
++++ b/slime/backends/megatron_utils/model.py
+@@ -416,6 +416,10 @@ def forward_only(
+     if use_rollout_top_p_replay:
+         batch_keys = _with_rollout_top_p_token_keys(args, batch_keys)
+ 
++    sparse_opd = getattr(args, "opd_top_k", 0) and not store_prefix
++    if sparse_opd:
++        batch_keys.extend(("opd_topk_ids", "opd_topk_logps"))
++
+     def forward_step(
+         data_iterator: DataIterator, model: GPTModel, return_schedule_plan: bool = False
+     ) -> tuple[torch.Tensor, Callable[[torch.Tensor], dict[str, list[torch.Tensor]]]]:
+@@ -467,6 +471,8 @@ def forward_only(
+         if use_rollout_top_p_replay:
+             output_kwargs.update(get_rollout_top_p_logprob_kwargs(args, batch))
+ 
++        if sparse_opd:
++            output_kwargs.update(opd_topk_ids=batch["opd_topk_ids"], opd_topk_logps=batch["opd_topk_logps"])
+         return output_tensor, partial(f, **output_kwargs)
+ 
+     # Turn on evaluation mode which disables dropout.
+@@ -620,6 +626,7 @@ def train_one_step(
+                     "rollout_topk_log_probs",
+                     "rollout_top_p_log_probs",
+                     "teacher_log_probs",
++                    "opd_reverse_kl",
+                     "rollout_mask_sums",
+                     # Only present when dumping train debug data; lets the loss
+                     # snapshot each sample's log_probs keyed by rollout position.
+diff --git a/slime/data/batch_builder.py b/slime/data/batch_builder.py
+index 3e178b7..2ca71fa 100644
+--- a/slime/data/batch_builder.py
++++ b/slime/data/batch_builder.py
+@@ -221,7 +221,11 @@ class BatchBuilder:
+                 raise ValueError("Reward normalization requires group_index on every sample or none of them")
+             rollouts = {}
+             sample_rollouts = []
++            sparse_opd = getattr(self.args, "opd_top_k", 0)
+             for position, (sample, reward) in enumerate(zip(samples, raw_rewards, strict=True)):
++                if sparse_opd and sample.remove_sample:
++                    sample_rollouts.append(None)
++                    continue
+                 rid = sample.rollout_id if sample.rollout_id is not None else sample.index
+                 key = ("rollout", rid) if rid is not None else ("position", position)
+                 if key in rollouts:
+@@ -249,6 +253,8 @@ class BatchBuilder:
+                 ):
+                     centered = centered / (centered.std() + 1e-6)
+                 rewards[positions] = centered
++            if sparse_opd:
++                return raw_rewards, [float(rewards[i]) if i is not None else 0.0 for i in sample_rollouts]
+             return raw_rewards, rewards[sample_rollouts].tolist()
+ 
+         return raw_rewards, raw_rewards
+@@ -434,6 +440,13 @@ class BatchBuilder:
+         if any(sample.multimodal_train_inputs is not None for sample in samples):
+             train_data["multimodal_train_inputs"] = [sample.multimodal_train_inputs for sample in samples]
+ 
++        if getattr(self.args, "opd_top_k", 0):
++            for key in ("opd_topk_ids", "opd_topk_logps"):
++                values = [getattr(sample, key) for sample in samples]
++                if any(value is None for value in values):
++                    raise ValueError(f"Missing {key}; check the sparse OPD reward hook")
++                train_data[key] = values
++
+         if samples[0].teacher_log_probs is not None:
+             train_data["teacher_log_probs"] = [sample.teacher_log_probs for sample in samples]
+ 
+@@ -482,6 +495,8 @@ class BatchBuilder:
+             "source_names",
+             "prompt",
+             "teacher_log_probs",
++            "opd_topk_ids",
++            "opd_topk_logps",
+         ]
+         if transport == "straw":
+             from straw.protocol import digest
+diff --git a/slime/observability/train_metric_utils.py b/slime/observability/train_metric_utils.py
+index 07ddd93..d02a3d0 100644
+--- a/slime/observability/train_metric_utils.py
++++ b/slime/observability/train_metric_utils.py
+@@ -168,6 +168,8 @@ def log_rollout_data(
+             "rollout_mask_sums",
+             "rollout_topk_token_ids",
+             "rollout_topk_log_probs",
++            "opd_topk_ids",
++            "opd_topk_logps",
+             "rollout_top_p_token_ids",
+             "rollout_top_p_token_offsets",
+             "rollout_top_p_log_probs",
+diff --git a/slime/rollout/sparse_opd.py b/slime/rollout/sparse_opd.py
+new file mode 100644
+index 0000000..d3a0cf1
+--- /dev/null
++++ b/slime/rollout/sparse_opd.py
+@@ -0,0 +1,87 @@
++"""Teacher top-K scores and sampled reverse KL with an 'other tokens' bucket."""
++import math
++import aiohttp
++import torch
++
++from slime.rollout.rm_hub.math_utils import grade_answer_verl
++
++
++def teacher_topk(meta, response_ids, k):
++    length = len(response_ids)
++    if not length:
++        return [], []
++    observed = meta["input_token_logprobs"][-length:]
++    rows = meta["input_top_logprobs"][-length:]
++    if [int(item[1]) for item in observed] != list(response_ids) or len(rows) != length:
++        raise ValueError("Teacher scores do not align with student response tokens")
++    ids, logps = [], []
++    for row in rows:
++        if row is None or len(row) != k:
++            raise ValueError(f"Teacher must provide exactly {k} alternatives per response token")
++        row_ids = [int(item[1]) for item in row]
++        row_logps = [float(item[0]) for item in row]
++        if len(set(row_ids)) != k or any(
++            token < 0 or not math.isfinite(lp) or lp > 0
++            for token, lp in zip(row_ids, row_logps, strict=True)
++        ):
++            raise ValueError("Invalid teacher top-K token IDs or log probabilities")
++        ids.append(row_ids)
++        logps.append(row_logps)
++    return ids, logps
++
++
++async def reward_func(args, sample, **kwargs):
++    length = sample.response_length
++    if length == 0 or sample.status == sample.Status.TRUNCATED or length >= args.rollout_max_response_len:
++        sample.remove_sample = True
++        sample.opd_topk_ids, sample.opd_topk_logps = [], []
++        return 0.0
++    prompt_length = len(sample.tokens) - length
++    if prompt_length <= 0:
++        raise ValueError("Teacher scoring requires a nonempty prompt")
++
++    payload = {
++        "input_ids": sample.tokens,
++        "sampling_params": {"temperature": 1.0, "max_new_tokens": 0, "skip_special_tokens": False},
++        "return_logprob": True,
++        "logprob_start_len": prompt_length - 1,
++        "top_logprobs_num": args.opd_top_k,
++    }
++    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=1800)) as client:
++        async with client.post(args.rm_url, json=payload) as response:
++            if response.status != 200:
++                raise RuntimeError(f"Teacher scoring failed ({response.status}): {(await response.text())[:1000]}")
++            result = await response.json()
++    sample.opd_topk_ids, sample.opd_topk_logps = teacher_topk(
++        result["meta_info"], sample.tokens[-length:], args.opd_top_k
++    )
++    return float(grade_answer_verl(sample.response.rsplit("</think>", 1)[-1], str(sample.label)))
++
++
++@torch.no_grad()
++def sampled_bucket_kl(logits, actions, ids, teacher_logps, vocab_size):
++    """Return log P(bucket(action)) - log Q(bucket(action)) for each sampled token."""
++    if not len(ids):
++        # The reward hook leaves the sparse scores empty for discarded responses.
++        return logits.new_zeros(logits.shape[0])
++    ids = torch.as_tensor(ids, device=logits.device, dtype=torch.long)
++    teacher = torch.as_tensor(teacher_logps, device=logits.device, dtype=torch.float32)
++    if ids.shape != teacher.shape or ids.ndim != 2 or ids.shape[0] != len(actions):
++        raise ValueError("Teacher top-K rows do not align with student response logits")
++    if (ids >= vocab_size).any() or (ids < 0).any() or (actions >= vocab_size).any():
++        raise ValueError("Teacher or student token ID outside the shared vocabulary")
++
++    def bucket_log_prob(head, matches):
++        # Clamp the tail probability at FP32 epsilon when the head rounds to one.
++        head_mass = head.logsumexp(-1).exp().clamp(max=1 - torch.finfo(head.dtype).eps)
++        chosen = head.gather(-1, matches.long().argmax(-1, keepdim=True)).squeeze(-1)
++        return torch.where(matches.any(-1), chosen, torch.log1p(-head_mass))
++
++    output = []
++    for begin in range(0, len(actions), 256):
++        end = begin + 256
++        chunk = logits[begin:end, :vocab_size]
++        head = chunk.gather(-1, ids[begin:end]) - chunk.logsumexp(-1, keepdim=True)
++        matches = ids[begin:end] == actions[begin:end, None]
++        output.append(bucket_log_prob(head, matches) - bucket_log_prob(teacher[begin:end], matches))
++    return torch.cat(output)
+diff --git a/slime/utils/arguments.py b/slime/utils/arguments.py
+index 269f968..45ce1cc 100644
+--- a/slime/utils/arguments.py
++++ b/slime/utils/arguments.py
+@@ -1275,6 +1275,9 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
+                 default=1.0,
+                 help="On-policy distillation KL penalty coefficient. Default is 1.0.",
+             )
++            parser.add_argument("--opd-top-k", type=int, default=0, help="Teacher top-K plus a tail bucket; 0 uses existing OPD.")
++            parser.add_argument("--opd-grpo-coef", type=float, default=1.0, help="GRPO coefficient in sparse OPD.")
++            parser.add_argument("--opd-vocab-size", type=int, default=None, help="Shared model vocabulary size before Megatron padding.")
+             parser.add_argument(
+                 "--opd-teacher-load",
+                 type=str,
+@@ -1933,6 +1936,26 @@ def slime_validate_args(args):
+                 "please make sure it is a valid megatron checkpoint directory."
+             )
+ 
++    if args.opd_top_k < 0:
++        raise ValueError("--opd-top-k must be nonnegative")
++    if args.opd_top_k:
++        import math
++
++        if not args.use_opd or args.opd_type != "sglang" or args.advantage_estimator != "grpo":
++            raise ValueError("Sparse OPD requires --use-opd --opd-type sglang --advantage-estimator grpo")
++        if not args.opd_vocab_size or args.opd_top_k >= args.opd_vocab_size:
++            raise ValueError("Sparse OPD requires 0 < --opd-top-k < --opd-vocab-size")
++        if not all(math.isfinite(c) and c >= 0 for c in (args.opd_grpo_coef, args.opd_kl_coef)):
++            raise ValueError("Sparse OPD coefficients must be finite and nonnegative")
++        if args.rollout_temperature != 1 or args.rollout_top_p != 1 or args.rollout_top_k != -1:
++            raise ValueError("Sparse OPD requires untruncated student sampling at temperature 1")
++        if args.use_rollout_logprobs or args.allgather_cp or args.rollout_data_transport != "object-store":
++            raise ValueError("Sparse OPD requires actor log-probs, no allgather CP, and object-store transport")
++        if getattr(args, "tensor_model_parallel_size", 1) != 1 or getattr(args, "context_parallel_size", 1) != 1:
++            raise ValueError("Sparse OPD reference requires tensor and context parallel sizes of 1")
++        if args.custom_rm_path != "slime.rollout.sparse_opd.reward_func" or args.custom_reward_post_process_path:
++            raise ValueError("Use the sparse OPD reward hook and standard GRPO group normalization")
++
+     # Validate on-policy distillation (OPD) arguments
+     if args.use_opd:
+         if args.opd_type is None:
+diff --git a/slime/utils/types.py b/slime/utils/types.py
+index d92e438..9b7354f 100644
+--- a/slime/utils/types.py
++++ b/slime/utils/types.py
+@@ -143,6 +143,8 @@ class Sample:
+         None  # Routed experts from rollout engine
+     )
+     remove_sample: bool = False
++    opd_topk_ids: list[list[int]] | None = None
++    opd_topk_logps: list[list[float]] | None = None
+     teacher_log_probs: list[float] | None = None  # Log probabilities from teacher model for OPD
+ 
+     class Status(Enum):
+diff --git a/train.py b/train.py
+index ffbb5d7..5b6ba6e 100644
+--- a/train.py
++++ b/train.py
+@@ -1,4 +1,7 @@
+ import logging
++import os
++
++import httpx
+ 
+ import ray
+ 
+@@ -48,7 +51,14 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
+         if args.eval_interval is not None and rollout_id == 0 and not args.skip_eval_before_train:
+             ray.get(rollout_manager.eval.remote(rollout_id))
+ 
+-        rollout_data_ref = ray.get(rollout_manager.generate.remote(rollout_id))
++        teacher_url = os.environ.get("OPD_COLOCATED_TEACHER")
++        if teacher_url:
++            httpx.post(f"{teacher_url}/resume_memory_occupation", json={}, timeout=180).raise_for_status()
++        try:
++            rollout_data_ref = ray.get(rollout_manager.generate.remote(rollout_id))
++        finally:
++            if teacher_url:
++                httpx.post(f"{teacher_url}/release_memory_occupation", json={}, timeout=180).raise_for_status()
+ 
+         if args.offload_rollout:
+             ray.get(rollout_manager.offload.remote())
